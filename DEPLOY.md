@@ -1,32 +1,63 @@
 # Hướng dẫn deploy CiteVerifier lên VPS
 
-Hướng dẫn này dùng image Docker đã build sẵn (đẩy lên Docker Hub qua GitHub Actions). Trên VPS bạn **không cần** clone code, chỉ cần 2 file: `docker-compose.prod.yml` và `.env`.
+Dùng image Docker đã build sẵn (tự động đẩy lên Docker Hub qua GitHub Actions mỗi khi push code). Trên VPS không cần clone code, chỉ cần 2 file: `docker-compose.prod.yml` và `.env`.
 
-## Trước khi bắt đầu
+## Chuẩn bị
 
-- VPS đã có Docker + Docker Compose (bỏ qua nếu đã có sẵn).
-- Image đã được build và đẩy lên Docker Hub: việc này tự động chạy mỗi khi push code lên branch `main` (qua workflow [`docker-publish.yml`](.github/workflows/docker-publish.yml)). Workflow này cần 2 secret đã khai báo trong GitHub repo (Settings → Secrets and variables → Actions):
+- VPS đã có Docker + Docker Compose.
+- GitHub repo đã khai báo 2 secret (Settings → Secrets and variables → Actions) để workflow [`docker-publish.yml`](.github/workflows/docker-publish.yml) build & push image lên Docker Hub:
   - `DOCKER_USERNAME`
   - `DOCKER_PASSWORD` (nên dùng Access Token của Docker Hub, không dùng mật khẩu thật)
 
-## Bước 1: Copy 2 file deploy lên VPS
+## Deploy lần đầu
+
+**1. Tạo thư mục và file cấu hình trên VPS**
 
 ```bash
 mkdir -p ~/citeverifier && cd ~/citeverifier
-scp docker-compose.prod.yml deploy.env.example user@your-vps:~/citeverifier/
 ```
 
-## Bước 2: Tạo file `.env`
+Tạo file `docker-compose.prod.yml` với nội dung (copy từ repo, hoặc paste trực tiếp bằng `nano docker-compose.prod.yml`):
 
-Trên VPS:
+```yaml
+services:
+  dblp-service:
+    image: ${DOCKERHUB_USERNAME}/citeverifier-dblp-service:${IMAGE_TAG:-latest}
+    container_name: citeverifier-dblp-service
+    ports:
+      - '${DBLP_PORT:-8093}:8091'
+    environment:
+      DATA_DIR: '/data'
+      CORS_ORIGINS: '${CORS_ORIGINS:-http://localhost:8092}'
+    volumes:
+      - dblp_data:/data
+    restart: unless-stopped
+
+  citeverifier-web:
+    image: ${DOCKERHUB_USERNAME}/citeverifier-web:${IMAGE_TAG:-latest}
+    container_name: citeverifier-web
+    ports:
+      - '${WEB_PORT:-8092}:8092'
+    environment:
+      DBLP_DB_PATH: '/data/dblp.sqlite'
+      CITEVERIFIER_DATA_DIR: '/runtime'
+    volumes:
+      - dblp_data:/data
+      - citeverifier_runtime:/runtime
+    depends_on:
+      - dblp-service
+    restart: unless-stopped
+
+volumes:
+  dblp_data:
+  citeverifier_runtime:
+```
+
+**2. Tạo file `.env`**
 
 ```bash
-cd ~/citeverifier
-cp deploy.env.example .env
 nano .env
 ```
-
-Sửa các giá trị cho đúng:
 
 ```
 DOCKERHUB_USERNAME=<username docker hub của bạn>
@@ -36,39 +67,37 @@ DBLP_PORT=8093
 CORS_ORIGINS=http://localhost:8092
 ```
 
-- `DOCKERHUB_USERNAME`: phải đúng tên account đã push image (`<username>/citeverifier-web`, `<username>/citeverifier-dblp-service`).
-- `CORS_ORIGINS`: nếu deploy ra domain thật qua Cloudflare Tunnel, xem phần [Deploy qua Cloudflare Tunnel](#deploy-qua-cloudflare-tunnel-tuỳ-chọn) dưới đây.
+- `DOCKERHUB_USERNAME` phải đúng tên account đã push image (`<username>/citeverifier-web`, `<username>/citeverifier-dblp-service`).
 
-## Bước 3: Pull image và chạy
+**3. Pull image và chạy**
 
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env pull
 docker compose -f docker-compose.prod.yml --env-file .env up -d
 ```
 
-Lệnh này khởi động 2 container:
-- `citeverifier-dblp-service` — chạy ở port `${DBLP_PORT}` (mặc định `8093`), đây là trang console để build database DBLP.
-- `citeverifier-web` — chạy ở port `${WEB_PORT}` (mặc định `8092`), đây là web UI để tìm kiếm/verify citation.
+Khởi động 2 container, dùng chung volume `dblp_data`:
 
-Hai container dùng chung 1 volume (`dblp_data`) để web đọc được file sqlite mà `dblp-service` build ra.
+- `citeverifier-dblp-service` — port `${DBLP_PORT}` (mặc định `8093`) — console build database DBLP.
+- `citeverifier-web` — port `${WEB_PORT}` (mặc định `8092`) — web UI tìm kiếm/verify citation.
 
-## Bước 4: Build database DBLP (chỉ làm 1 lần)
+**4. Build database DBLP (chỉ làm 1 lần)**
 
-Database **không** được đóng gói sẵn trong image, cần build lần đầu sau khi container chạy:
+Database không đóng gói sẵn trong image, cần build lần đầu:
 
 1. Mở `http://<ip-hoặc-domain-vps>:8093/bootstrap`.
-2. Bấm **Start** — hệ thống sẽ tải `dblp.xml.gz`/`dblp.dtd` từ dblp.org rồi build ra `dblp.sqlite`. File tải về khoảng 1GB, có thể mất từ vài chục phút tới vài giờ tuỳ cấu hình VPS.
+2. Bấm **Start** — hệ thống tải `dblp.xml.gz`/`dblp.dtd` từ dblp.org rồi build ra `dblp.sqlite`. File ~1GB, có thể mất từ vài chục phút tới vài giờ.
 3. Đợi `status` chuyển thành `completed`.
 
-Database build xong sẽ được lưu lâu dài trong volume `dblp_data`, không mất khi restart hay update container.
+Database build xong lưu lâu dài trong volume `dblp_data`, không mất khi restart hoặc update container.
 
-## Bước 5: Kiểm tra
+**5. Kiểm tra**
 
-Mở `http://<ip-hoặc-domain-vps>:8092`, thử tìm 1 tiêu đề bài báo bất kỳ để xác nhận hoạt động.
+Mở `http://<ip-hoặc-domain-vps>:8092`, thử tìm 1 tiêu đề bài báo để xác nhận hoạt động.
 
-## Cập nhật khi có version mới
+## Redeploy (khi có version mới)
 
-Khi có image mới được push (commit mới lên `main`, hoặc tag `v*` nếu bạn cố định `IMAGE_TAG`):
+Mỗi khi push code mới lên `main`, GitHub Actions tự build & push image mới lên Docker Hub. Trên VPS chỉ cần:
 
 ```bash
 cd ~/citeverifier
@@ -76,9 +105,26 @@ docker compose -f docker-compose.prod.yml --env-file .env pull
 docker compose -f docker-compose.prod.yml --env-file .env up -d
 ```
 
-Container sẽ được tạo lại với image mới, volume `dblp_data` vẫn giữ nguyên (không cần build lại database).
+Container được tạo lại với image mới, volume `dblp_data` vẫn giữ nguyên (không mất database đã build).
 
-> ⚠️ Nếu `dblp-service` đang trong lúc build database mà bạn chạy lệnh update, quá trình build sẽ bị gián đoạn (container bị restart). Kiểm tra trạng thái ở `http://<host>:8093/bootstrap` trước, chỉ update khi `status` là `completed` hoặc `idle`.
+> ⚠️ Nếu `dblp-service` đang build database mà bạn redeploy, quá trình build sẽ bị gián đoạn (container restart). Kiểm tra `status` ở `http://<host>:8093/bootstrap` trước, chỉ redeploy khi `status` là `completed` hoặc `idle`.
+
+## Khi cần sửa `docker-compose.prod.yml` hoặc `.env`
+
+Sửa trực tiếp trên VPS bằng `nano`, không cần đụng tới code/CI-CD:
+
+```bash
+cd ~/citeverifier
+nano docker-compose.prod.yml   # hoặc: nano .env
+```
+
+Sửa xong, áp dụng lại:
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env up -d
+```
+
+(không cần `pull` nếu chỉ đổi file cấu hình, image không đổi).
 
 ## Các lệnh hữu ích
 
@@ -96,42 +142,3 @@ docker compose -f docker-compose.prod.yml down
 # Dừng và XOÁ LUÔN database (hiếm khi cần dùng)
 docker compose -f docker-compose.prod.yml down -v
 ```
-
-## Deploy qua Cloudflare Tunnel (tuỳ chọn)
-
-Nếu bạn có domain riêng quản lý trên Cloudflare (ví dụ `bean9.net`) và muốn expose ra internet qua Cloudflare Tunnel thay vì mở port trực tiếp trên VPS:
-
-1. Cài `cloudflared` trên VPS, tạo 1 tunnel.
-2. Vì web UI (8092) và bootstrap console (8093) là 2 ứng dụng hoàn toàn khác nhau (không phải cùng app, khác path), bạn cần map **2 subdomain riêng** tới 2 port, không thể chỉ tunnel 1 port mà dùng được cả hai. Khai báo trong `config.yml` của `cloudflared`:
-
-   ```yaml
-   tunnel: <tunnel-id>
-   credentials-file: /root/.cloudflared/<tunnel-id>.json
-
-   ingress:
-     - hostname: app.bean9.net
-       service: http://localhost:8092
-     - hostname: dblp.bean9.net
-       service: http://localhost:8093
-     - service: http_status:404
-   ```
-
-3. Tạo DNS record cho từng hostname:
-   ```bash
-   cloudflared tunnel route dns <tunnel-id> app.bean9.net
-   cloudflared tunnel route dns <tunnel-id> dblp.bean9.net
-   ```
-   Cloudflare tự cấp HTTPS, không cần cấu hình SSL/cert ở backend.
-
-4. Sửa `CORS_ORIGINS` trong `.env` thành domain thật, dùng `https://` (vì Cloudflare terminate TLS trước khi traffic vào container):
-   ```
-   CORS_ORIGINS=https://app.bean9.net,https://dblp.bean9.net
-   ```
-   (`CORS_ORIGINS` chỉ thực sự cần thiết nếu có domain khác gọi cross-origin sang API của `dblp-service`; trang `/bootstrap` tự gọi API chính nó nên vẫn chạy được dù không set, nhưng set cho chắc.)
-
-5. Restart để áp dụng `.env` mới:
-   ```bash
-   docker compose -f docker-compose.prod.yml --env-file .env up -d
-   ```
-
-Sau đó truy cập `https://app.bean9.net` và `https://dblp.bean9.net/bootstrap` — không cần mở port trực tiếp trên firewall VPS nữa.
