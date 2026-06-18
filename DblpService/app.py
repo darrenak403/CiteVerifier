@@ -86,9 +86,9 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 @app.get("/bootstrap", response_class=HTMLResponse)
 def bootstrap_console(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(
+        request,
         "bootstrap.html",
         {
-            "request": request,
             "app_version": APP_VERSION,
             "visit_count": _next_visit(),
             "default_xml_gz_url": DEFAULT_XML_GZ_URL,
@@ -324,7 +324,7 @@ class PipelineManager:
                 daemon=True,
             )
             self._thread.start()
-            return self.snapshot()
+        return self.snapshot()
 
     def stop(self) -> dict[str, Any]:
         self._stop.set()

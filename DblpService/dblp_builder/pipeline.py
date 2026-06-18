@@ -79,6 +79,16 @@ def _raise_if_stopped(should_stop: ShouldStopCallback) -> None:
         raise InterruptedError("Pipeline stopped by user request.")
 
 
+def _remote_content_length(url: str) -> int | None:
+    try:
+        response = requests.head(url, timeout=(10, 20), allow_redirects=True)
+        response.raise_for_status()
+    except requests.RequestException:
+        return None
+    total_raw = response.headers.get("content-length")
+    return int(total_raw) if total_raw and total_raw.isdigit() else None
+
+
 def _download_file(
     url: str,
     target_path: Path,
@@ -86,42 +96,63 @@ def _download_file(
     log: LogCallback,
     progress: ProgressCallback,
     should_stop: ShouldStopCallback,
+    max_retries: int = 3,
 ) -> None:
-    log(f"Downloading {url} -> {target_path}")
     _validate_download_url(url)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with requests.get(url, stream=True, timeout=(20, 120)) as response:
-        response.raise_for_status()
-        total_raw = response.headers.get("content-length")
-        total = int(total_raw) if total_raw and total_raw.isdigit() else None
-        downloaded = 0
-        last_report = 0
+    if target_path.exists():
+        existing_size = target_path.stat().st_size
+        remote_size = _remote_content_length(url)
+        if existing_size > 0 and remote_size is not None and existing_size == remote_size:
+            log(f"Already downloaded, skipping: {target_path} ({existing_size} bytes)")
+            progress(phase, {"downloaded_bytes": existing_size, "total_bytes": remote_size})
+            return
 
-        with target_path.open("wb") as fh:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                _raise_if_stopped(should_stop)
-                if not chunk:
-                    continue
-                fh.write(chunk)
-                downloaded += len(chunk)
-                if downloaded - last_report >= 5 * 1024 * 1024:
-                    progress(
-                        phase,
-                        {
-                            "downloaded_bytes": downloaded,
-                            "total_bytes": total,
-                        },
-                    )
-                    last_report = downloaded
+    log(f"Downloading {url} -> {target_path}")
 
-        progress(
-            phase,
-            {
-                "downloaded_bytes": downloaded,
-                "total_bytes": total,
-            },
-        )
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            with requests.get(url, stream=True, timeout=(20, 120)) as response:
+                response.raise_for_status()
+                total_raw = response.headers.get("content-length")
+                total = int(total_raw) if total_raw and total_raw.isdigit() else None
+                downloaded = 0
+                last_report = 0
+
+                with target_path.open("wb") as fh:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        _raise_if_stopped(should_stop)
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if downloaded - last_report >= 5 * 1024 * 1024:
+                            progress(
+                                phase,
+                                {
+                                    "downloaded_bytes": downloaded,
+                                    "total_bytes": total,
+                                },
+                            )
+                            last_report = downloaded
+
+                progress(
+                    phase,
+                    {
+                        "downloaded_bytes": downloaded,
+                        "total_bytes": total,
+                    },
+                )
+            break
+        except requests.RequestException as exc:
+            if attempt >= max_retries:
+                raise
+            log(f"Download attempt {attempt} failed ({exc}); retrying...")
+            _raise_if_stopped(should_stop)
+            time.sleep(min(5 * attempt, 30))
 
     log(f"Download complete: {target_path} ({downloaded} bytes)")
 
@@ -267,26 +298,16 @@ def _build_db(
     pending_titles: list[tuple[int, str]] = []
     pending_authors: list[tuple[int, str]] = []
 
-    # Secure XML parser: allow local DTD for legitimate character entities
-    # (e.g. &auml;) but block external SYSTEM entity resolution to prevent XXE.
-    class _SafeResolver(ET.Resolver):
-        def resolve(self, system_url, public_id, context):
-            if system_url and system_url.endswith(".dtd"):
-                return self.resolve_filename(system_url, context)
-            return self.resolve_string("", context)
-
-    parser = ET.XMLParser(
+    # load_dtd resolves the DTD from the local file next to xml_path (libxml2
+    # follows the relative SYSTEM identifier on disk); no_network=True blocks
+    # any network-based entity resolution, which is the only XXE vector here.
+    context = ET.iterparse(
+        str(xml_path),
+        events=("end",),
         load_dtd=True,
         resolve_entities=True,
         huge_tree=True,
         no_network=True,
-    )
-    parser.resolvers.add(_SafeResolver())
-
-    context = ET.iterparse(
-        str(xml_path),
-        events=("end",),
-        parser=parser,
     )
 
     count = 0

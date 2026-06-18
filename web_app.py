@@ -154,9 +154,9 @@ def _single_search_result(db_path: Path, title: str, max_candidates: int) -> dic
 def index(request: Request) -> HTMLResponse:
     visit_count = runtime_store.increment_counter("web_page_views")
     return templates.TemplateResponse(
+        request,
         "web_index.html",
         {
-            "request": request,
             "app_version": APP_VERSION,
             "visit_count": visit_count,
         },

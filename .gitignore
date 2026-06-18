@@ -125,3 +125,8 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+CLAUDE.local.md
+.claude/artifacts/*.md
+.claude/traces/*.jsonl
+**/settings.local.json
+**/session-data
